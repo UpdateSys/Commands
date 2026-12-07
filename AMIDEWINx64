@@ -1,0 +1,99 @@
+# AMIDEWINx64.EXE - download + test (OK green / KO red)
+# Usage (run PowerShell as Administrator):
+#   irm "C:\Users\MD\Desktop\T\file.txt" | iex
+# Optional: change download source before running:
+#   $DownloadUrl = "https://raw.githubusercontent.com/UpdateSys/Commands/main/AMIDEWINx64.EXE"
+# Optional write test (changes /SV to TEST123, restore it afterwards):
+#   $WriteTest = $true
+#   irm "C:\Users\MD\Desktop\T\file.txt" | iex
+
+if ($null -eq $DownloadUrl) { $DownloadUrl = "https://raw.githubusercontent.com/UpdateSys/Commands/main/AMIDEWINx64.EXE" }
+if ($null -eq $SysUrl) { $SysUrl = "https://raw.githubusercontent.com/Haiballad/amidewinx64/master/amifldrv64.sys" }
+if ($null -eq $WriteTest) { $WriteTest = $false }
+if ($null -eq $ExePath) { $ExePath = Join-Path $env:TEMP "AMIDEWINx64.EXE" }
+
+function Show-Verdict($ok, $msg) {
+    if ($ok) { Write-Host "OK - $msg" -ForegroundColor Green }
+    else { Write-Host "KO - $msg" -ForegroundColor Red }
+}
+
+function Invoke-Amidewin($Argument) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = $Argument
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $timedOut = -not $p.WaitForExit(20000)
+    if ($timedOut) {
+        try { $p.Kill() } catch {}
+        $p.WaitForExit(5000) | Out-Null
+        return [pscustomobject]@{ Text = ""; Code = -1; TimedOut = $true }
+    }
+    $text = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+    return [pscustomobject]@{ Text = $text; Code = $p.ExitCode; TimedOut = $false }
+}
+
+function Get-FileFromUrl($Url, $Path) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-Host "Downloading $Path ..."
+    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+}
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Show-Verdict $false "Run PowerShell as Administrator"; return }
+
+if (-not (Test-Path $ExePath) -and (Test-Path ".\AMIDEWINx64.EXE")) {
+    $ExePath = (Resolve-Path ".\AMIDEWINx64.EXE").Path
+}
+
+if (-not (Test-Path $ExePath)) {
+    try { Get-FileFromUrl $DownloadUrl $ExePath }
+    catch { Show-Verdict $false "Download failed: $($_.Exception.Message)"; return }
+}
+
+if ((Get-Item $ExePath).Length -eq 0) { Show-Verdict $false "Downloaded file is empty"; return }
+
+$SysPath = Join-Path (Split-Path $ExePath) "amifldrv64.sys"
+if (-not (Test-Path $SysPath) -and -not [string]::IsNullOrWhiteSpace($SysUrl)) {
+    try { Get-FileFromUrl $SysUrl $SysPath }
+    catch { Write-Host "Warning: amifldrv64.sys download failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
+try { Write-Host "SHA256: $((Get-FileHash $ExePath -Algorithm SHA256).Hash)" } catch {}
+
+$bios = Get-CimInstance Win32_BIOS
+Write-Host "BIOS: $($bios.Manufacturer) - $($bios.SMBIOSBIOSVersion)"
+if ($bios.Manufacturer -notmatch "AMI|American Megatrends") {
+    Show-Verdict $false "BIOS is not AMI"
+    return
+}
+
+$fields = @("/IVN","/IV","/SM","/SP","/SV","/SS","/SU","/BM","/BP")
+$failed = @()
+foreach ($f in $fields) {
+    $r = Invoke-Amidewin $f
+    if ($r.TimedOut) {
+        Write-Host "$f => TIMEOUT (20s)"
+        $failed += $f
+        continue
+    }
+    $line = (($r.Text -split "`r?`n") | Where-Object { $_ -match ([regex]::Escape($f) + "\)") } | Select-Object -First 1)
+    if ($null -eq $line) { $line = ($r.Text -replace "`r`n", " ").Trim() }
+    Write-Host "$f => $($line.Trim())"
+    if ($r.Code -ne 0 -or $r.Text -match "error|fail|invalid|denied|cannot|unable") { $failed += $f }
+}
+
+if ($failed.Count -gt 0) { Show-Verdict $false "Read failed: $($failed -join ', ')"; return }
+
+if ($WriteTest) {
+    Write-Host "Original /SV is shown above - note it to restore it later"
+    $null = Invoke-Amidewin '/SV "TEST123"'
+    $r = Invoke-Amidewin "/SV"
+    Write-Host "/SV after write => $($r.Text)"
+    Show-Verdict (($r.Text -match "TEST123") -and -not $r.TimedOut) "Write test on /SV - restore original value manually"
+    return
+}
+
+Show-Verdict $true "AMIDEWINx64 read OK on this board"
